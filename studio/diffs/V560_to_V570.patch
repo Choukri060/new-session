@@ -1,0 +1,130 @@
+--- ../mathspace-v560/MathSpace-AI-Command-Center-V560.py	2026-12-09 08:37:03.110003286 +0000
++++ MathSpace-AI-Command-Center-V570.py	2026-12-09 08:38:21.436709861 +0000
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """MathSpace AI Command Center — local-only, Python 3.11+, standard library.
+-V5.6.0 (cumulative on V5.5.0): + MS-14 local preview, scan fixes. V5.5.0: + MS-09 isolation (worktrees). V5.4.0: + MS-08 CONT cycle / mission JSON exchange. V5.3.0: + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
++V5.7.0 (cumulative on V5.6.0): + MS-10 agent status. V5.6.0: + MS-14 local preview, scan fixes. V5.5.0: + MS-09 isolation (worktrees). V5.4.0: + MS-08 CONT cycle / mission JSON exchange. V5.3.0: + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
+ Phone mode is enabled with the environment variable MATHSPACE_PHONE=1."""
+ import argparse, ctypes, datetime, json, os, pathlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.request, webbrowser
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+@@ -2088,7 +2088,7 @@
+ MISSION_VERDICTS=('PARTIAL','VERIFIED','BLOCKED_LOCAL','BLOCKED_APPROVAL','PENDING')
+ MISSION_SECRET_RE=re.compile(r'(sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S{12,})',re.I)
+ 
+-def job_tail(jid,limit=4000):
++def mission_tail(jid,limit=4000):
+     p=job_path(jid)/'output.log'
+     if not p.is_file():return ''
+     with p.open('rb') as f:
+@@ -2102,7 +2102,7 @@
+       'job':j,'attempts':t['attempts'],'reviews':[r for r in x['reviews'] if r['task']==t['id']][-5:],
+       'imports':[r for r in x.get('imports',[]) if r['task']==t['id']][-5:],'generated':now(),
+       'rules':'no student data, no secrets, no push/merge/deploy; verdicts require human review in Studio'}
+-    if include_output and j:out['output_tail_local_only']=job_tail(j['id'])
++    if include_output and j:out['output_tail_local_only']=mission_tail(j['id'])
+     return out
+ 
+ def mission_import(d,state):
+@@ -2320,6 +2320,73 @@
+         return {'message':'Aperçu local démarré (127.0.0.1 seulement)','preview':preview_row(pid,PREVIEWS[pid])}
+ 
+ 
++
++# ---- V5.7.0 MS-10: real agent connection status (nothing is simulated; auth is only "connected" after a real probe) ----
++AGENT_LOCK=threading.RLock();AGENT_CLIS=('claude','codex','opencode')
++def agents_file():return JOBDIR/'agents-v57.json'
++def agents_read():
++    p=agents_file()
++    if not p.exists():return {'schema':1,'probes':{}}
++    x=json.loads(p.read_text(encoding='utf-8'))
++    if not isinstance(x,dict) or x.get('schema')!=1 or not isinstance(x.get('probes'),dict):raise ValueError('Registre agents invalide; ne pas écraser')
++    return x
++def ollama_tags():
++    import urllib.request
++    try:
++        with urllib.request.urlopen('http://127.0.0.1:11434/api/tags',timeout=2) as r:
++            return [m.get('name','') for m in json.loads(r.read().decode('utf-8','replace')).get('models',[]) if isinstance(m,dict)]
++    except (OSError,ValueError):return None
++def agent_version(ex):
++    rc,out,err=run([ex,'--version'],timeout=12,cwd=JOBDIR)
++    t=(out or err).strip().splitlines()
++    return (t[0][:80] if t else '') if rc==0 else ''
++def agents_state():
++    with AGENT_LOCK:
++        probes=agents_read()['probes'];rows=[]
++        for a in AGENT_CLIS:
++            ex=executable(a);p=probes.get(a)
++            if not ex:rows.append({'agent':a,'status':'ABSENT','detail':'CLI introuvable dans le PATH','probe':p});continue
++            v=agent_version(ex)
++            if not v:rows.append({'agent':a,'status':'BROKEN','detail':'--version a échoué','path':ex,'probe':p});continue
++            st='INSTALLED'
++            if p:st={'ok':'CONNECTED','auth':'AUTH_REQUIRED'}.get(p['result'],'FAILED')
++            rows.append({'agent':a,'status':st,'version':v,'path':ex,'probe':p,'detail':'Installé; authentification NON prouvée (lancer une sonde)' if st=='INSTALLED' else (p or {}).get('detail','')})
++        tags=ollama_tags();ex=executable('ollama')
++        rows.append({'agent':'ollama','status':'RUNNING' if tags is not None else ('INSTALLED_NOT_RUNNING' if ex else 'ABSENT'),'models':tags or [],'path':ex or '','detail':'API locale 127.0.0.1:11434' if tags is not None else ''})
++        rows.append({'agent':'qwen','status':'MODEL_PRESENT' if tags and any('qwen' in m.lower() for m in tags) else ('NEEDS_OLLAMA' if tags is None else 'MODEL_ABSENT'),'models':[m for m in (tags or []) if 'qwen' in m.lower()],'detail':'via Ollama local'})
++        key=bool(os.getenv('MATHSPACE_OPENAI_API_KEY') or os.getenv('OPENAI_API_KEY'));mod=bool(os.getenv('MATHSPACE_OPENAI_MODEL'))
++        rows.append({'agent':'chatgpt','status':'API_CONFIGURED_UNTESTED' if key and mod else 'LINK_ONLY','detail':'Variables API présentes (non testées; clé API ≠ abonnement ChatGPT)' if key and mod else 'Pas de CLI. Utiliser la conversation dans le navigateur ou configurer l’API.'})
++        return {'schema':1,'agents':rows,'at':now(),'note':'CONNECTED = une sonde réelle a réussi (date indiquée). Rien n’est simulé.'}
++def agent_probe_args(a,ex,pf):
++    if a=='claude':return [ex,'-p','--permission-mode','plan','--output-format','text'],'Reply with exactly: OK'
++    if a=='codex':return [ex,'-a','never','exec','--sandbox','read-only','-'],'Reply with exactly: OK'
++    return [ex,'run','--agent','plan','Reply with exactly: OK'],''
++def agents_action(d):
++    action=string(d,'action',30)
++    if action=='list':return agents_state()
++    if action!='probe':raise ValueError('Action inconnue')
++    a=string(d,'agent',30)
++    if a not in AGENT_CLIS:raise FieldError('agent','Sonde disponible pour: '+', '.join(AGENT_CLIS))
++    if d.get('consent') is not True:raise FieldError('consent','Confirmer l’envoi d’un message de test (« Reply with exactly: OK », aucune donnée de projet) au fournisseur')
++    ex=executable(a)
++    if not ex:raise FieldError('agent','CLI introuvable')
++    with AGENT_LOCK:
++        args,stdin=agent_probe_args(a,ex,None);env={**os.environ,'PYTHONUTF8':'1','NO_COLOR':'1'};env.pop('MATHSPACE_OPENAI_API_KEY',None)
++        t0=time.time()
++        try:
++            pr=subprocess.run(fixed_cli(args),cwd=JOBDIR,input=stdin or None,stdin=None if stdin else subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,encoding='utf-8',errors='replace',timeout=120,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
++            rc,out=pr.returncode,pr.stdout or ''
++        except subprocess.TimeoutExpired:rc,out=124,'timeout'
++        except OSError as e:rc,out=999,str(e)
++        if rc==0 and re.search(r'\bok\b',out,re.I):res,kind='ok','success'
++        else:
++            kind=classify_failure('failed',rc,out);res='auth' if kind=='auth' else 'fail'
++        detail={'ok':'Réponse reçue','auth':'Authentification requise (lancer le CLI et se connecter)'}.get(res,'Échec: '+kind)
++        x=agents_read();x['probes'][a]={'result':res,'kind':kind,'exit':rc,'at':now(),'seconds':round(time.time()-t0,1),'detail':detail}
++        atomic_json(agents_file(),x)
++    return {'message':detail,'probe':x['probes'][a]}
++
++
+ PROTECTED_DONE=('/api/coordination','/api/acceptance','/api/development','/api/orchestration','/api/conversations','/api/terminal','/api/sync','/api/scan')
+ class Handler(BaseHTTPRequestHandler):
+     def log_message(self,*a):pass
+@@ -2403,6 +2470,10 @@
+             try:return self.send(200,skill_audit())
+             except (ValueError,OSError,KeyError) as e:return self.send(400,{'error':str(e)[:500]})
+         if path=='/api/projects':return self.send(200,projects_state())
++        if path=='/api/agents':
++            if not tok_ok(self.headers.get('X-MS-Token','')):return self.send(403,{'error':'Local authorization required'})
++            try:return self.send(200,agents_state())
++            except (ValueError,OSError) as e:return self.send(400,{'error':str(e)[:500]})
+         if path=='/api/preview':
+             if not tok_ok(self.headers.get('X-MS-Token','')):return self.send(403,{'error':'Local authorization required'})
+             return self.send(200,preview_state())
+@@ -2427,6 +2498,7 @@
+             if self.path=='/api/projects':return self.send(200,projects_action(d))
+             if self.path=='/api/isolation':return self.send(200,iso_action(d))
+             if self.path=='/api/preview':return self.send(200,preview_action(d))
++            if self.path=='/api/agents':return self.send(200,agents_action(d))
+             if self.path=='/api/development':return self.send(200,dev_action(d))
+             if self.path=='/api/orchestration':return self.send(200,orch_action(d))
+             if self.path=='/api/conversations':return self.send(200,conversation_action(d))
+@@ -2457,7 +2529,7 @@
+     JOBDIR=(a.state_dir.expanduser().resolve() if a.state_dir else BASE/'Command-Center-Sessions');JOBDIR.mkdir(parents=True,exist_ok=True)
+     server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler);PORT=server.server_port
+     for line in studio_boot():print('[état] '+line,flush=True)
+-    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.6.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
++    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.7.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
+     if not a.no_browser and not PHONE:webbrowser.open(url)
+     try:server.serve_forever()
+     except KeyboardInterrupt:pass

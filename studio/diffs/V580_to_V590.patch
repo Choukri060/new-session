@@ -1,0 +1,42 @@
+--- ../mathspace-v580/MathSpace-AI-Command-Center-V580.py	2026-12-09 08:39:26.336502420 +0000
++++ MathSpace-AI-Command-Center-V590.py	2026-12-09 08:41:16.902863914 +0000
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """MathSpace AI Command Center — local-only, Python 3.11+, standard library.
+-V5.8.0 (cumulative on V5.7.0): + /studio hub page (CONT, agents, isolation, preview). V5.7.0: + MS-10 agent status. V5.6.0: + MS-14 local preview, scan fixes. V5.5.0: + MS-09 isolation (worktrees). V5.4.0: + MS-08 CONT cycle / mission JSON exchange. V5.3.0: + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
++V5.9.0 (cumulative on V5.8.0): + write sessions isolated in worktrees (lease), protected-branch write guard. V5.8.0: + /studio hub page (CONT, agents, isolation, preview). V5.7.0: + MS-10 agent status. V5.6.0: + MS-14 local preview, scan fixes. V5.5.0: + MS-09 isolation (worktrees). V5.4.0: + MS-08 CONT cycle / mission JSON exchange. V5.3.0: + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
+ Phone mode is enabled with the environment variable MATHSPACE_PHONE=1."""
+ import argparse, ctypes, datetime, json, os, pathlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.request, webbrowser
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+@@ -834,6 +834,14 @@
+         project=android_repo()
+         if not (from_queue or conversation or orchestration or coordination) or not project or mode!='read-only' or agent not in ('codex','claude','opencode'):raise ValueError('Android: utiliser la file de lecture seule avec dépôt lié.')
+         prefix+='\nAndroid source repository is the current working directory; audit only.\n'
++    lease=string(d,'lease',80,False)
++    if lease:
++        if target!='web':raise ValueError('Isolation: cible web uniquement')
++        l=next((l for l in iso_read()['leases'] if l['id']==lease and l['status']=='active'),None)
++        if not l or P(l['repo']).resolve()!=ROOT.resolve() or not P(l['path']).is_dir():raise ValueError('Réservation d’isolation inconnue, libérée ou d’un autre dépôt')
++        project=P(l['path']);prefix+='\nIsolated git worktree (branch '+l['branch']+') is the current working directory. Reserved scope: '+', '.join(l['scope'])+'. Stay inside it. Never switch branch, never push.\n'
++    elif mode=='workspace-write' and target=='web' and git_head(project)[1] in ISO_PROTECTED:
++        raise ValueError('Écriture refusée sur la branche protégée « '+git_head(project)[1]+' » : créer d’abord un worktree isolé (/studio → Isolation) et passer son identifiant (lease).')
+     head,branch=git_head(project)
+     with JOB_LOCK:
+         if conversation and project.resolve()!=P(conversation_get(conversation)['project']).resolve():raise ValueError('Dépôt de conversation changé')
+@@ -848,6 +856,7 @@
+         if wid and workflow_get(wid)['next_index']!=stage_index:raise ValueError('Le circuit a changé; actualiser.')
+         jid=uuid.uuid4().hex;j={'id':jid,'agent':agent,'task':task or 'Libre','mode':mode,'status':'running','start':now(),'end':None,'exit':None,'model':model,'prompt':prompt,'parent':parent,'workflow':wid,'stage':stage_index,'order':time.time_ns(),'target':target,'project':str(project),'head':head,'branch':branch}
+         if coordination:j['coordination']=coordination
++        if lease:j['lease']=lease
+         if conversation:j['conversation']=conversation
+         if orchestration:j.update(orchestration=orchestration[0],orchestration_stage=orchestration[1])
+         job_path(jid).mkdir();save_job(j);ACTIVE[jid]=None
+@@ -2574,7 +2583,7 @@
+     JOBDIR=(a.state_dir.expanduser().resolve() if a.state_dir else BASE/'Command-Center-Sessions');JOBDIR.mkdir(parents=True,exist_ok=True)
+     server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler);PORT=server.server_port
+     for line in studio_boot():print('[état] '+line,flush=True)
+-    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.8.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
++    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.9.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
+     if not a.no_browser and not PHONE:webbrowser.open(url)
+     try:server.serve_forever()
+     except KeyboardInterrupt:pass

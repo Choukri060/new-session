@@ -1,0 +1,270 @@
+--- /tmp/claude-0/s/132265256711/scratchpad/w/MathSpace-AI-Command-Center-V520.py	2026-12-09 07:42:40.957132980 +0000
++++ MathSpace-AI-Command-Center-V530.py	2026-12-09 08:21:48.632463317 +0000
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """MathSpace AI Command Center — local-only, Python 3.11+, standard library.
+-V5.2.0 (cumulative on V5.1.1): P0 fixes + cross-platform (Windows / Linux / Android via Termux+proot).
++V5.3.0 (cumulative on V5.2.0): + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
+ Phone mode is enabled with the environment variable MATHSPACE_PHONE=1."""
+ import argparse, ctypes, datetime, json, os, pathlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.request, webbrowser
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+@@ -21,7 +21,7 @@
+     want=TOKEN if want is None else want
+     return isinstance(got,str) and secrets.compare_digest(got.encode('utf-8','replace'),want.encode('utf-8','replace'))
+ 
+-STUDIO_VERSION='5.2.0'; STATE_SCHEMA=1
++STUDIO_VERSION='5.3.0'; STATE_SCHEMA=1
+ class FieldError(ValueError):
+     """ValueError that tells the UI which input field to mark."""
+     def __init__(self,field,msg):super().__init__(msg);self.field=field
+@@ -192,6 +192,210 @@
+             if k:out.append({'path':str(d),'kind':k,'identity_a':android_identity(d)['verified']})
+             if len(out)>=40:return out
+     return out
++
++# ---------------- MS-07: persistent multi-project registry (read-only toward the projects) ----------------
++PROJECTS_LOCK=threading.RLock()
++STATE_DIR_NAME='Command-Center-Sessions'
++PROJECT_OWNERS=('','owner','chatgpt','claude','codex','opencode','ollama','qwen')
++KNOWN_QUERY_KEYS=('ms-course',)
++_PROBE_CACHE={}
++
++def projects_file():return JOBDIR/'projects-v53.json'
++def projects_read():
++    p=projects_file()
++    if not p.exists():return {'schema':1,'projects':[]}
++    x=json.loads(p.read_text(encoding='utf-8'))
++    if not isinstance(x,dict) or x.get('schema')!=1 or not isinstance(x.get('projects'),list):raise ValueError('Registre des projets invalide; ne pas écraser')
++    return x
++def projects_save(x):atomic_json(projects_file(),x)
++
++def _git_out(path,*args):
++    git=executable('git')
++    if not git:return None
++    c,o,_=run([git,*args],cwd=path,timeout=6)
++    return o.strip() if c==0 else None
++
++def project_probe(path):
++    """Read-only inspection: never checks out, fetches, writes, or reads secret-looking files."""
++    x=P(path);out={'path':str(x),'exists':x.exists(),'kind':None,'role':'other','git':None,'identity':None,'outward_links':[],'sha256':None,'at':now()}
++    if not x.exists():out['status']='missing';return out
++    out['status']='present'
++    if x.is_file():
++        s=x.suffix.lower();out['kind']='apk' if s=='.apk' else 'archive' if s in ('.zip','.7z','.tar','.gz','.tgz') else 'file'
++        if SECRET_RE.search(x.name):out['kind']='file';out['note']='Nom évoquant un secret : non lu.';return out
++        try:
++            if x.stat().st_size<=150_000_000:
++                with x.open('rb') as f:out['sha256']=hashlib.file_digest(f,'sha256').hexdigest()
++        except OSError:pass
++        return out
++    x=x.resolve();top=_git_out(x,'rev-parse','--show-toplevel')
++    if top:
++        if P(top).resolve()==x:
++            st=_git_out(x,'status','--porcelain','--untracked-files=normal')
++            out['git']={'root':True,'head':_git_out(x,'rev-parse','--short','HEAD'),'branch':_git_out(x,'rev-parse','--abbrev-ref','HEAD'),'changes':len(st.splitlines()) if st is not None else None}
++        else:out['git']={'root':False,'toplevel':top}
++    web=(x/'index.html').is_file() and (x/'docs/mathspace-control/tasks').is_dir()
++    ak=None if web else android_kind(x)
++    out['kind']=ak or ('git-repo' if out['git'] and out['git']['root'] else 'folder')
++    if web:out['role']='web'
++    elif ak:
++        ident=android_identity(x);out['identity']=ident
++        out['role']='android-a' if ident['verified'] else 'android-b-suspended' if ident['b_hits'] and not ident['a_hits'] else 'android-unconfirmed'
++    # symlinks pointing outside the root (bounded, names only)
++    n=0;stack=[(str(x),0)]
++    while stack and n<3000 and len(out['outward_links'])<20:
++        d,lvl=stack.pop()
++        try:entries=list(os.scandir(d))
++        except OSError:continue
++        for e in entries:
++            n+=1
++            try:
++                if e.is_symlink():
++                    t=P(e.path).resolve()
++                    if not (t==x or t.is_relative_to(x)):out['outward_links'].append(P(e.path).relative_to(x).as_posix())
++                elif e.is_dir(follow_symlinks=False) and lvl<3 and e.name not in SKIP_DIRS:stack.append((e.path,lvl+1))
++            except (OSError,ValueError):continue
++    return out
++
++def project_branch_ok(e):
++    want=e.get('branch_allowed') or ''
++    if not want:return None
++    g=(e.get('probe') or {}).get('git') or {}
++    return g.get('branch')==want
++
++def project_roots_known():
++    roots=[ROOT.parent]
++    if os.name=='nt':roots+=[P(s) for _,s in COORD_ROOTS]
++    roots+=[P.home()/'Downloads',P.home()/'MathSpace']
++    seen=[];[seen.append(r) for r in roots if r not in seen]
++    return seen
++
++def project_candidates(reg):
++    have={P(e['path']).resolve() for e in reg['projects']};out=[];seen=set()
++    for r in project_roots_known():
++        try:
++            if not r.is_dir():continue
++            kids=sorted(r.iterdir())[:80]
++        except OSError:continue
++        for c in [r]+kids:
++            try:
++                if c.is_symlink():continue
++                c=c.resolve()
++                if c in have or c in seen or c==JOBDIR or c==ROOT or c.is_relative_to(JOBDIR) or STATE_DIR_NAME in c.parts:continue
++                if c.is_file() and c.suffix.lower() not in ('.zip','.apk'):continue
++                if c.is_dir() and c.name in SKIP_DIRS:continue
++            except OSError:continue
++            seen.add(c);pr=project_probe(c)
++            out.append(pr)
++            if len(out)>=40:break
++        if len(out)>=40:break
++    return sorted(out,key=lambda p:(p['kind']=='folder',p['path']))
++
++def project_row(e):
++    return {**e,'branch_ok':project_branch_ok(e),'virtual':False}
++
++def projects_state():
++    with PROJECTS_LOCK:
++        reg=projects_read();rows=[project_row(e) for e in reg['projects']];paths={P(e['path']).resolve() for e in reg['projects']}
++        now_m=time.monotonic();hit=_PROBE_CACHE.get('web')
++        if not hit or now_m-hit[0]>5:_PROBE_CACHE['web']=hit=(now_m,project_probe(ROOT))
++        if ROOT not in paths:rows.insert(0,{'id':'web-main','label':'MathSpace Web (dépôt actif du Studio)','path':str(ROOT),'owner':'','status':'confirmed','branch_allowed':'','preview_route':'','excluded':[],'probe':hit[1],'branch_ok':None,'virtual':True})
++        ai=None
++        try:ai=android_info()
++        except (OSError,ValueError):pass
++        if ai and P(ai['path']).resolve() not in paths:
++            rows.append({'id':'android-linked','label':'Android lié (Lier Android)','path':ai['path'],'owner':'','status':'confirmed' if ai['identity']['verified'] else 'unconfirmed','branch_allowed':'','preview_route':'','excluded':[],'probe':{'kind':ai['kind'],'role':'android-a' if ai['identity']['verified'] else 'android-unconfirmed','identity':ai['identity'],'apks':ai['apks']},'branch_ok':None,'virtual':True})
++        return {'schema':1,'projects':rows,'state_dir':str(JOBDIR),'registry_file':str(projects_file()),'note':'Le registre ne modifie, ne synchronise et ne supprime jamais les projets : lecture seule (git rev-parse/status).'}
++
++def _entry(reg,pid):
++    e=next((e for e in reg['projects'] if e['id']==pid),None)
++    if not e:raise ValueError('Projet inconnu (les entrées virtuelles ne se modifient pas : les enregistrer d’abord)')
++    return e
++
++def projects_action(d):
++    action=string(d,'action',20)
++    with PROJECTS_LOCK:
++        reg=projects_read()
++        if action=='detect':return {'candidates':project_candidates(reg)}
++        if action=='add':
++            if d.get('confirmed') is not True:raise FieldError('confirmed','Confirmation du propriétaire requise pour enregistrer un projet.')
++            raw=d.get('path')
++            if not isinstance(raw,str) or not raw.strip():raise FieldError('path','Chemin vide.')
++            if len(raw)>1000:raise FieldError('path','Chemin trop long.')
++            x=P(raw.strip().strip('"')).expanduser().resolve()
++            if not x.exists():raise FieldError('path','Introuvable : '+str(x))
++            if x==JOBDIR or x.is_relative_to(JOBDIR) or JOBDIR.is_relative_to(x) or STATE_DIR_NAME in x.parts:raise FieldError('path','Un dossier d’état du Studio (sessions, scans, sauvegardes) ne peut pas être un projet.')
++            pr=project_probe(x)
++            if pr['role']=='android-b-suspended':raise FieldError('path','Application B (mathspacenative) suspendue : refusée.')
++            for e in reg['projects']+[{'id':'web-main','label':'Web (dépôt actif)','path':str(ROOT)}]:
++                r=P(e['path']).resolve()
++                if r==x:
++                    if e['id']=='web-main':continue    # the active Web repo may be registered explicitly once
++                    raise FieldError('path','Déjà enregistré : '+e['id'])
++                if (x.is_relative_to(r) or r.is_relative_to(x)) and d.get('allow_overlap') is not True:raise FieldError('path','Chevauche '+e['id']+' ('+e.get('label','')+'). Confirmer avec allow_overlap si voulu.')
++            if len(reg['projects'])>=100:raise ValueError('Limite de 100 projets')
++            owner=string(d,'owner',20,False)
++            if owner not in PROJECT_OWNERS:raise FieldError('owner','Propriétaire inconnu.')
++            pid='p-'+uuid.uuid4().hex[:10]
++            e={'id':pid,'label':string(d,'label',80,False) or x.name,'path':str(x),'owner':owner,'status':'confirmed','branch_allowed':'','preview_route':'','excluded':[],'probe':pr,'created':now(),'confirmed_at':now()}
++            reg['projects'].append(e);projects_save(reg);return {'message':'Projet enregistré (aucun fichier touché).','id':pid,'probe':pr}
++        pid=string(d,'id',40,True);e=_entry(reg,pid)
++        if action=='refresh':
++            e['probe']=pr=project_probe(e['path']);e['status']='confirmed' if pr['exists'] else 'missing';e['last_refresh']=now();projects_save(reg);return {'message':'Projet actualisé (lecture seule).','probe':pr,'branch_ok':project_branch_ok(e)}
++        if action=='remove':
++            if d.get('confirmed') is not True:raise FieldError('confirmed','Confirmation requise.')
++            reg['projects']=[x for x in reg['projects'] if x['id']!=pid];projects_save(reg);return {'message':'Enregistrement retiré ; aucun fichier supprimé.'}
++        if action=='update':
++            if 'label' in d:e['label']=string(d,'label',80)
++            if 'owner' in d:
++                if d['owner'] not in PROJECT_OWNERS:raise FieldError('owner','Propriétaire inconnu.')
++                e['owner']=d['owner']
++            if 'branch_allowed' in d:
++                b=d['branch_allowed']
++                if d.get('confirmed') is not True:raise FieldError('confirmed','Confirmer le changement de branche autorisée.')
++                if not isinstance(b,str) or not re.fullmatch(r'[A-Za-z0-9._/-]{0,120}',b) or '..' in b:raise FieldError('branch_allowed','Nom de branche invalide.')
++                e['branch_allowed']=b
++            if 'preview_route' in d:
++                rt=d['preview_route']
++                if not isinstance(rt,str) or len(rt)>300:raise FieldError('preview_route','Route invalide.')
++                if rt:
++                    pth,_,q=rt.partition('?')
++                    if not re.fullmatch(r'/[A-Za-z0-9_./-]*',pth) or pth.startswith('//') or '..' in pth.split('/'):raise FieldError('preview_route','Chemin relatif simple requis (ex. /soutien-tc.html).')
++                    for kv in (q.split('&') if q else []):
++                        k,_,v=kv.partition('=')
++                        if k not in KNOWN_QUERY_KEYS or not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',v):raise FieldError('preview_route','Paramètre non autorisé : '+k+' (connus : '+', '.join(KNOWN_QUERY_KEYS)+').')
++                e['preview_route']=rt
++            if 'excluded' in d:
++                ex=d['excluded']
++                if not isinstance(ex,list) or len(ex)>50 or any(not isinstance(s,str) or not re.fullmatch(r'[\w.*/ -]{1,120}',s) or '..' in s for s in ex):raise FieldError('excluded','Liste de motifs relatifs invalide (≤50).')
++                e['excluded']=ex
++            projects_save(reg);return {'message':'Projet mis à jour.','project':project_row(e)}
++    raise ValueError('Action Projets inconnue')
++
++PROJECTS_HTML=r"""<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MathSpace · Projets</title><style>
++:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0b0e17;color:#e9edf6;font:14px/1.45 system-ui,sans-serif;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr);overflow:hidden}
++header{padding:10px 14px;background:#101420;border-bottom:1px solid #31394b;display:flex;gap:10px;align-items:center;flex-wrap:wrap}h1{font-size:17px;margin:0;color:#bb94ff}main{overflow:auto;padding:12px;display:grid;gap:10px;align-content:start}
++.card{background:#131824;border:1px solid #31394b;border-radius:10px;padding:10px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.muted{color:#98a5bb;font-size:12px;overflow-wrap:anywhere}
++button,input,select{font:inherit;background:#181e2c;color:#e9edf6;border:1px solid #31394b;border-radius:8px;padding:7px 10px}input{flex:1;min-width:180px}button:hover{border-color:#bb94ff}
++.tag{font-size:11px;border:1px solid #31394b;border-radius:99px;padding:1px 8px}.ok{color:#42e5ac}.warn{color:#f2c66d}.bad{color:#ff8a8a}#msg{min-height:1.4em}
++</style></head><body><header><h1>π Projets · المشاريع</h1><a href="/" style="color:#54c8ff">← Mission Control</a><span id="msg" class="muted" role="status"></span></header><main>
++<section class="card"><div class="row"><input id="path" placeholder="Chemin du projet / مسار المشروع"><select id="owner"><option value="">propriétaire…</option><option>owner</option><option>chatgpt</option><option>claude</option><option>codex</option><option>opencode</option></select><label class="muted"><input type="checkbox" id="ok" style="min-width:0;flex:none"> je confirme</label><button id="add">Enregistrer</button><button id="detect">Détecter les candidats</button><button id="reload">↻</button></div><div class="muted">Lecture seule : aucun checkout, fetch, écriture ni suppression sur les projets.</div></section>
++<section id="cands" class="card" hidden><b>Candidats</b><div id="clist"></div></section><section id="list"></section></main><script>'use strict';
++const T='__TOKEN__',$=i=>document.getElementById(i);const H={'X-MS-Token':T};
++async function api(p,b){const r=await fetch(p,b?{method:'POST',headers:{...H,'Content-Type':'application/json'},body:JSON.stringify(b)}:{headers:H,cache:'no-store'});const j=await r.json();if(!r.ok){const e=new Error(j.error||r.status);e.field=j.field;throw e}return j}
++function say(t,bad){$('msg').textContent=t;$('msg').className='muted '+(bad?'bad':'ok')}
++function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
++function card(p){const c=el('div','card'),r=el('div','row');r.append(el('b','',p.label),el('span','tag',p.probe.kind||'?'),el('span','tag',p.probe.role||'other'),el('span','tag '+(p.status==='confirmed'?'ok':'warn'),p.status));if(p.virtual)r.append(el('span','tag','virtuel'));c.append(r);
++ const g=p.probe.git;c.append(el('div','muted',p.path+(g&&g.root?'  ·  '+g.branch+' @ '+g.head+'  ·  '+g.changes+' modif.':'')+(p.branch_allowed?'  ·  branche autorisée: '+p.branch_allowed+(p.branch_ok===false?' ✗ différente':' ✓'):'')));
++ if(p.probe.outward_links&&p.probe.outward_links.length)c.append(el('div','muted warn','Liens sortants: '+p.probe.outward_links.join(', ')));
++ if(!p.virtual){const a=el('div','row');const rf=el('button','','Actualiser');rf.onclick=()=>act({action:'refresh',id:p.id});const rm=el('button','','Retirer');rm.onclick=()=>act({action:'remove',id:p.id,confirmed:$('ok').checked});a.append(rf,rm);c.append(a)}return c}
++async function load(){const s=await api('/api/projects');const L=$('list');L.replaceChildren(...s.projects.map(card));say(s.projects.length+' projet(s) · état: '+s.state_dir)}
++async function act(b){try{const r=await api('/api/projects',b);say(r.message||'ok');await load()}catch(e){say(e.message,1)}}
++$('add').onclick=()=>act({action:'add',path:$('path').value,owner:$('owner').value,confirmed:$('ok').checked});
++$('reload').onclick=()=>load().catch(e=>say(e.message,1));
++$('detect').onclick=async()=>{try{const r=await api('/api/projects',{action:'detect'});const L=$('clist');L.replaceChildren();$('cands').hidden=false;if(!r.candidates.length)L.append(el('div','muted','Aucun candidat.'));
++ for(const p of r.candidates){const row=el('div','row');const b=el('button','','Utiliser');b.onclick=()=>{$('path').value=p.path;scrollTo(0,0)};row.append(b,el('span','tag',p.kind||'?'),el('span','tag',p.role),el('span','muted',p.path));L.append(row)}}catch(e){say(e.message,1)}};
++load().catch(e=>say(e.message,1));</script></body></html>"""
+ def now(): return datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec='seconds')
+ def note(s):
+     with LOCK: CACHE['messages']=(CACHE['messages']+[{'at':now(),'message':str(s)[:500]}])[-70:]
+@@ -1911,6 +2115,7 @@
+         if not self.valid():return self.send(403,{'error':'Local only'})
+         path=urlsplit(self.path).path
+         if path=='/':return self.send(200,HTML.replace('__TOKEN__',TOKEN).encode('utf-8'),'text/html; charset=utf-8')
++        if path=='/projects':return self.send(200,PROJECTS_HTML.replace('__TOKEN__',TOKEN).encode('utf-8'),'text/html; charset=utf-8')
+         if path=='/api/coordination':
+             if not tok_ok(self.headers.get('X-MS-Token','')):return self.send(403,{'error':'Local authorization required'})
+             try:return self.send(200,coord_state())
+@@ -1979,6 +2184,7 @@
+         if path=='/api/skill-audit':
+             try:return self.send(200,skill_audit())
+             except (ValueError,OSError,KeyError) as e:return self.send(400,{'error':str(e)[:500]})
++        if path=='/api/projects':return self.send(200,projects_state())
+         if path=='/api/android-candidates':return self.send(200,{'candidates':android_candidates(),'linked':android_info()})
+         if path=='/api/state':
+             with LOCK: data=json.loads(json.dumps(CACHE))
+@@ -1993,6 +2199,7 @@
+             if not isinstance(d,dict):raise ValueError('Invalid body')
+             if self.path=='/api/coordination':return self.send(200,coord_action(d))
+             if self.path=='/api/acceptance':return self.send(200,acceptance_action(d))
++            if self.path=='/api/projects':return self.send(200,projects_action(d))
+             if self.path=='/api/development':return self.send(200,dev_action(d))
+             if self.path=='/api/orchestration':return self.send(200,orch_action(d))
+             if self.path=='/api/conversations':return self.send(200,conversation_action(d))
+@@ -2018,12 +2225,12 @@
+ 
+ def main():
+     global ROOT,BASE,PORT,JOBDIR
+-    p=argparse.ArgumentParser();p.add_argument('--repo',type=P,default=P.home()/'MathSpace/mathspace-next');p.add_argument('--port',type=int,default=int(os.environ.get('MATHSPACE_PORT','8767')));p.add_argument('--no-browser',action='store_true');a=p.parse_args();ROOT=a.repo.expanduser().resolve();BASE=ROOT.parent
++    p=argparse.ArgumentParser();p.add_argument('--repo',type=P,default=P.home()/'MathSpace/mathspace-next');p.add_argument('--port',type=int,default=int(os.environ.get('MATHSPACE_PORT','8767')));p.add_argument('--no-browser',action='store_true');p.add_argument('--state-dir',type=P,default=None,help='state folder (default: <repo parent>/Command-Center-Sessions)');a=p.parse_args();ROOT=a.repo.expanduser().resolve();BASE=ROOT.parent
+     if not (ROOT/'index.html').is_file() or not (ROOT/'docs/mathspace-control/tasks').is_dir():sys.exit('MathSpace repository or task registry missing: '+str(ROOT))
+-    JOBDIR=BASE/'Command-Center-Sessions';JOBDIR.mkdir(exist_ok=True)
++    JOBDIR=(a.state_dir.expanduser().resolve() if a.state_dir else BASE/'Command-Center-Sessions');JOBDIR.mkdir(parents=True,exist_ok=True)
+     server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler);PORT=server.server_port
+     for line in studio_boot():print('[état] '+line,flush=True)
+-    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.2.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
++    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.3.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
+     if not a.no_browser and not PHONE:webbrowser.open(url)
+     try:server.serve_forever()
+     except KeyboardInterrupt:pass

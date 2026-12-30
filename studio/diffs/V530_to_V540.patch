@@ -1,0 +1,91 @@
+--- ../mathspace-v530/MathSpace-AI-Command-Center-V530.py	2026-12-09 08:21:48.632463317 +0000
++++ MathSpace-AI-Command-Center-V540.py	2026-12-09 08:28:24.192210025 +0000
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """MathSpace AI Command Center — local-only, Python 3.11+, standard library.
+-V5.3.0 (cumulative on V5.2.0): + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
++V5.4.0 (cumulative on V5.3.0): + MS-08 CONT cycle / mission JSON exchange. V5.3.0: + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
+ Phone mode is enabled with the environment variable MATHSPACE_PHONE=1."""
+ import argparse, ctypes, datetime, json, os, pathlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.request, webbrowser
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+@@ -2073,10 +2073,61 @@
+     'Pour recup: branche chatgpt/contenu-recup-sesamath-20261208, comparer au HEAD réel sans changer de branche ni fetch automatique. '
+     'Si mauvaise branche ou source absente, le signaler et proposer la prochaine action. Retourner fichiers, preuves, tests réellement exécutés, écarts, proposition de diff sans écrire. Ne pas annoncer la mission terminée.')
+ 
++
++MISSION_SCHEMA='mathspace-mission-exchange-v1'
++MISSION_VERDICTS=('PARTIAL','VERIFIED','BLOCKED_LOCAL','BLOCKED_APPROVAL','PENDING')
++MISSION_SECRET_RE=re.compile(r'(sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_-]?key|token|secret|password)\s*[:=]\s*\S{12,})',re.I)
++
++def job_tail(jid,limit=4000):
++    p=job_path(jid)/'output.log'
++    if not p.is_file():return ''
++    with p.open('rb') as f:
++        f.seek(0,2);n=f.tell();f.seek(max(0,n-limit));return f.read().decode('utf-8',errors='replace')
++
++def mission_exchange(t,state,include_output=False):
++    """JSON handed to ChatGPT. No prompt text; no job output unless explicitly requested (local review only)."""
++    x=coord_read();j=t.get('job')
++    out={'schema':MISSION_SCHEMA,'id':t['id'],'title':t['title'],'owner':t['owner'],'area':t['area'],'status':t['status'],
++      'ready':t['ready'],'reason':t['reason'],'scope':t['write_scope'],'depends_on':t['depends_on'],'acceptance':t['acceptance'],
++      'job':j,'attempts':t['attempts'],'reviews':[r for r in x['reviews'] if r['task']==t['id']][-5:],
++      'imports':[r for r in x.get('imports',[]) if r['task']==t['id']][-5:],'generated':now(),
++      'rules':'no student data, no secrets, no push/merge/deploy; verdicts require human review in Studio'}
++    if include_output and j:out['output_tail_local_only']=job_tail(j['id'])
++    return out
++
++def mission_import(d,state):
++    """Records a ChatGPT proposal. NEVER changes a mission status (only a human review does)."""
++    if d.get('confirmed') is not True:raise FieldError('confirmed','Confirmer l’import (proposition, aucun changement de statut)')
++    x=d.get('payload')
++    if isinstance(x,str):
++        if len(x)>20000:raise FieldError('payload','Trop long (max 20000)')
++        try:x=json.loads(x)
++        except ValueError:raise FieldError('payload','JSON invalide')
++    if not isinstance(x,dict) or x.get('schema')!=MISSION_SCHEMA:raise FieldError('payload','Schéma attendu: '+MISSION_SCHEMA)
++    tid=x.get('id')
++    if not any(t['id']==tid for t in state['tasks']):raise FieldError('payload','Mission inconnue')
++    verdict=x.get('proposed_status','PENDING')
++    if verdict not in MISSION_VERDICTS:raise FieldError('payload','proposed_status inconnu')
++    note=x.get('note','')
++    if not isinstance(note,str) or len(note)>3000:raise FieldError('payload','note: texte ≤ 3000')
++    if MISSION_SECRET_RE.search(json.dumps(x,ensure_ascii=False)):raise FieldError('payload','Secret/jeton détecté: refusé')
++    d2=coord_read();d2.setdefault('imports',[]).append({'task':tid,'proposed_status':verdict,'note':note,'from':str(x.get('from',''))[:40],'at':now()});atomic_json(coord_store(),d2)
++    return {'message':'Proposition consignée; statut inchangé (revue humaine requise)','id':tid}
++
++
+ def coord_action(d):
+     action=string(d,'action',30)
+     with COORD_LOCK,JOB_LOCK:
+-        state=coord_state();tid=string(d,'id',30);t=next((x for x in state['tasks'] if x['id']==tid),None)
++        state=coord_state()
++        if action=='cont':
++            nid=state['next']
++            if not nid:
++                return {'next':None,'message':'Aucune mission autorisée prête','blocked':[{'id':x['id'],'reason':x['reason']} for x in state['tasks'] if x['reason'] and x['status']!='VERIFIED'][:30],'agents':state['agents']}
++            t0=next(x for x in state['tasks'] if x['id']==nid)
++            if d.get('start') is not True:
++                return {'next':nid,'message':'Plan CONT (aucun envoi)','mission':mission_exchange(t0,state),'prompt':coord_prompt(t0),'agents':state['agents'],'can_start':bool(state['agents']) and not state['busy'],'requires':'start=true, consent=true, agent'}
++            d=dict(d,id=nid);action='start'
++        tid=string(d,'id',30);t=next((x for x in state['tasks'] if x['id']==tid),None)
+         if not t:raise ValueError('Mission de coordination inconnue')
+         if action=='prepare':return {'message':'Mission préparée; aucun envoi','id':tid,'prompt':coord_prompt(t)}
+         if action=='review':
+@@ -2091,6 +2142,8 @@
+             if d.get('job','')!=job:raise ValueError('Session changée; actualiser')
+             x=coord_read();x['reviews'].append({'task':tid,'status':verdict,'job':job,'evidence':evidence,'at':now()});atomic_json(coord_store(),x)
+             return {'message':'Revue humaine consignée; aucun objectif Control Kit modifié'}
++        if action=='export':return mission_exchange(t,state,d.get('include_output') is True)
++        if action=='import':return mission_import(d,state)
+         if action!='start':raise ValueError('Action inconnue')
+         if d.get('consent') is not True:raise ValueError('Confirmer l’envoi de cette mission et l’absence de données privées')
+         if not t['ready'] or state['busy']:raise ValueError('Mission non disponible ou session active: '+t['reason'])
+@@ -2230,7 +2283,7 @@
+     JOBDIR=(a.state_dir.expanduser().resolve() if a.state_dir else BASE/'Command-Center-Sessions');JOBDIR.mkdir(parents=True,exist_ok=True)
+     server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler);PORT=server.server_port
+     for line in studio_boot():print('[état] '+line,flush=True)
+-    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.3.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
++    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.4.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
+     if not a.no_browser and not PHONE:webbrowser.open(url)
+     try:server.serve_forever()
+     except KeyboardInterrupt:pass

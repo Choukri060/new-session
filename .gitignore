@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+selftest-report/
+report/
+dist/
+*.tmp
+.env
+*.jks
+*.keystore
+Command-Center-Sessions/

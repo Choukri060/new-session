@@ -1,0 +1,131 @@
+--- ../mathspace-v540/MathSpace-AI-Command-Center-V540.py	2026-12-09 08:28:24.192210025 +0000
++++ MathSpace-AI-Command-Center-V550.py	2026-12-09 08:33:13.301128912 +0000
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ """MathSpace AI Command Center — local-only, Python 3.11+, standard library.
+-V5.4.0 (cumulative on V5.3.0): + MS-08 CONT cycle / mission JSON exchange. V5.3.0: + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
++V5.5.0 (cumulative on V5.4.0): + MS-09 isolation (worktrees). V5.4.0: + MS-08 CONT cycle / mission JSON exchange. V5.3.0: + MS-07 multi-project registry, explicit state dir (Windows / Linux / Android via Termux+proot).
+ Phone mode is enabled with the environment variable MATHSPACE_PHONE=1."""
+ import argparse, ctypes, datetime, json, os, pathlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.request, webbrowser
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+@@ -2157,6 +2157,92 @@
+         return new_job({'agent':agent,'prompt':coord_prompt(t),'mode':'read-only','consent':True,'target':t['target']},coordination=tid)
+ 
+ 
++
++# ---- V5.5.0 MS-09: isolation / conflict prevention (branches + git worktrees, never auto-publish) ----
++ISO_LOCK=threading.RLock()
++ISO_PROTECTED=('main','master','develop','trunk','release')
++def iso_file():return JOBDIR/'isolation-v55.json'
++def iso_read():
++    p=iso_file()
++    if not p.exists():return {'schema':1,'leases':[]}
++    x=json.loads(p.read_text(encoding='utf-8'))
++    if not isinstance(x,dict) or x.get('schema')!=1 or not isinstance(x.get('leases'),list):raise ValueError('Registre d’isolation invalide; ne pas écraser')
++    return x
++def iso_norm(sc):
++    out=[]
++    for s in sc:
++        s=re.sub(r'\s*\(.*?\)\s*$','',str(s)).strip().replace('\\','/')
++        while s.startswith('./'):s=s[2:]
++        if s and not s.startswith('/') and '..' not in s.split('/') and not re.match(r'^[A-Za-z]:',s):out.append(s.rstrip('/'))
++    return out
++def iso_overlap(a,b):
++    return any(x==y or x.startswith(y+'/') or y.startswith(x+'/') or x=='' or y=='' for x in a for y in b)
++def iso_git(repo,*args,timeout=60):
++    g=executable('git')
++    if not g:raise FieldError('project','git introuvable')
++    return run([g,*args],timeout=timeout,cwd=repo)
++def iso_repo(d):
++    pid=string(d,'project',80,False) or 'web-main'
++    row=next((r for r in projects_state()['projects'] if r['id']==pid),None)
++    if not row:raise FieldError('project','Projet inconnu: '+pid)
++    repo=P(row['path']).resolve()
++    rc,out,_=iso_git(repo,'rev-parse','--show-toplevel')
++    if rc or P(out.strip()).resolve()!=repo:raise FieldError('project','Le projet doit être la racine d’un dépôt git')
++    return pid,repo
++def iso_lease_row(l,repo=None):
++    r=dict(l)
++    p=P(l['path'])
++    r['exists']=p.is_dir()
++    if r['exists'] and l['status']=='active':
++        rc,out,_=iso_git(p,'status','--porcelain',timeout=15);r['dirty']=bool(out.strip()) if rc==0 else None
++        rc,out,_=iso_git(p,'rev-list','--count',l['base']+'..HEAD',timeout=15);r['commits_ahead']=int(out.strip()) if rc==0 and out.strip().isdigit() else None
++    return r
++def iso_state():
++    with ISO_LOCK:
++        x=iso_read();return {'schema':1,'leases':[iso_lease_row(l) for l in x['leases']],'root':str(JOBDIR/'worktrees'),'protected':list(ISO_PROTECTED),'policy':'Une branche et un worktree par mission, hors du dépôt ; périmètres réservés sans chevauchement ; aucune publication, fusion, push ni suppression de branche.'}
++def iso_action(d):
++    action=string(d,'action',30)
++    with ISO_LOCK:
++        if action=='list':return iso_state()
++        x=iso_read()
++        if action in ('plan','create'):
++            pid,repo=iso_repo(d);tid=string(d,'task',30)
++            t=next((t for t in COORD_PROGRAM['tasks'] if t['id']==tid),None)
++            if not t:raise FieldError('task','Mission inconnue')
++            scope=iso_norm(d.get('scope') if isinstance(d.get('scope'),list) and d.get('scope') else t['write_scope'])
++            if not scope:raise FieldError('scope','Périmètre vide ou invalide (chemins relatifs sans ..)')
++            clash=[l['id'] for l in x['leases'] if l['status']=='active' and l['repo']==str(repo) and iso_overlap(scope,l['scope'])]
++            rc,base,_=iso_git(repo,'rev-parse','HEAD')
++            if rc:raise FieldError('project','Dépôt sans commit')
++            base=base.strip();stamp=time.strftime('%Y%m%d-%H%M%S');lid='iso-'+tid.lower()+'-'+stamp
++            branch='studio/'+tid.lower()+'-'+stamp
++            path=JOBDIR/'worktrees'/lid
++            plan={'id':lid,'project':pid,'repo':str(repo),'task':tid,'branch':branch,'path':str(path),'base':base,'scope':scope,'conflicts':clash}
++            if action=='plan':return {'message':'Plan (aucune création)','plan':plan,'can_create':not clash}
++            if d.get('confirmed') is not True:raise FieldError('confirmed','Confirmer la création (branche + worktree hors du dépôt, rien n’est publié)')
++            if clash:raise FieldError('scope','Périmètre déjà réservé par: '+', '.join(clash))
++            if branch.split('/')[-1] in ISO_PROTECTED or branch in ISO_PROTECTED:raise FieldError('task','Nom de branche protégé')
++            path.parent.mkdir(parents=True,exist_ok=True)
++            rc,out,err=iso_git(repo,'worktree','add','-b',branch,str(path),base,timeout=120)
++            if rc:raise FieldError('project','git worktree: '+(err or out)[:300])
++            l={**plan,'status':'active','created':now()};l.pop('conflicts');x['leases'].append(l);atomic_json(iso_file(),x)
++            return {'message':'Worktree créé; branche locale uniquement, jamais poussée','lease':iso_lease_row(l)}
++        if action in ('release','check'):
++            lid=string(d,'id',80);l=next((l for l in x['leases'] if l['id']==lid),None)
++            if not l:raise FieldError('id','Réservation inconnue')
++            row=iso_lease_row(l)
++            if action=='check':return row
++            if d.get('confirmed') is not True:raise FieldError('confirmed','Confirmer la libération')
++            if l['status']!='active':raise FieldError('id','Déjà libérée')
++            if row['exists'] and row.get('dirty') is not False:raise FieldError('id','Worktree modifié ou illisible: libération refusée (aucune suppression de travail non commité)')
++            if row['exists']:
++                rc,out,err=iso_git(P(l['repo']),'worktree','remove',l['path'],timeout=60)   # no --force
++                if rc:raise FieldError('id','git worktree remove: '+(err or out)[:300])
++            l['status']='released';l['released']=now();atomic_json(iso_file(),x)
++            return {'message':'Réservation libérée; la branche '+l['branch']+' est conservée (aucune suppression de branche)'}
++        raise ValueError('Action inconnue')
++
++
+ PROTECTED_DONE=('/api/coordination','/api/acceptance','/api/development','/api/orchestration','/api/conversations','/api/terminal','/api/sync','/api/scan')
+ class Handler(BaseHTTPRequestHandler):
+     def log_message(self,*a):pass
+@@ -2238,6 +2324,10 @@
+             try:return self.send(200,skill_audit())
+             except (ValueError,OSError,KeyError) as e:return self.send(400,{'error':str(e)[:500]})
+         if path=='/api/projects':return self.send(200,projects_state())
++        if path=='/api/isolation':
++            if not tok_ok(self.headers.get('X-MS-Token','')):return self.send(403,{'error':'Local authorization required'})
++            try:return self.send(200,iso_state())
++            except (ValueError,OSError,KeyError,TypeError) as e:return self.send(400,{'error':str(e)[:500]})
+         if path=='/api/android-candidates':return self.send(200,{'candidates':android_candidates(),'linked':android_info()})
+         if path=='/api/state':
+             with LOCK: data=json.loads(json.dumps(CACHE))
+@@ -2253,6 +2343,7 @@
+             if self.path=='/api/coordination':return self.send(200,coord_action(d))
+             if self.path=='/api/acceptance':return self.send(200,acceptance_action(d))
+             if self.path=='/api/projects':return self.send(200,projects_action(d))
++            if self.path=='/api/isolation':return self.send(200,iso_action(d))
+             if self.path=='/api/development':return self.send(200,dev_action(d))
+             if self.path=='/api/orchestration':return self.send(200,orch_action(d))
+             if self.path=='/api/conversations':return self.send(200,conversation_action(d))
+@@ -2283,7 +2374,7 @@
+     JOBDIR=(a.state_dir.expanduser().resolve() if a.state_dir else BASE/'Command-Center-Sessions');JOBDIR.mkdir(parents=True,exist_ok=True)
+     server=ThreadingHTTPServer(('127.0.0.1',a.port),Handler);PORT=server.server_port
+     for line in studio_boot():print('[état] '+line,flush=True)
+-    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.4.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
++    print('[état] dépôt: '+str(ROOT)+' | sessions: '+str(JOBDIR),flush=True);url=f'http://127.0.0.1:{PORT}/';print('MathSpace AI Command Center V5.5.0 '+('Phone' if PHONE else 'Desktop')+': '+url+'\nKeep this window open. Ctrl+C to stop.',flush=True);start_refresh()
+     if not a.no_browser and not PHONE:webbrowser.open(url)
+     try:server.serve_forever()
+     except KeyboardInterrupt:pass
